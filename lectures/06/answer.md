@@ -15,6 +15,8 @@
   - **External server trust & data-egress boundaries**: Adding external servers in `app/mcp_servers.json` executes or sends queries outside the local process. For `fetch`, pinning the version (`==2026.11.11`) avoids unexpected upstream changes, and its defaults (`robots.txt` check observed in the STEP 3 trace before the `GET` request, plus blocking private IPs unless `--allow-private-ips` is set) limit SSRF risk. For remote HTTP servers like `aws`, server code cannot be inspected locally and search queries leave the local environment, so provider authenticity must be verified and secrets/PII must never be passed in queries.
   - **Open question**: When many MCP servers are configured at once (e.g., dozens of tools with verbose descriptions like AWS Knowledge's `read_documentation` and `get_regional_availability`), what patterns (such as tool search/deferred loading or per-task server filtering) best contain per-turn token overhead without hurting tool-routing accuracy?
 
+---
+
 ## Homework
 
 <!-- Complete one of the Basic, Implementation, or Advanced levels. -->
@@ -53,6 +55,8 @@ $ uv run --env-file .env python -m app.mcp_agent --trace "What will we learn in 
   - **Server-side extensibility without touching the client**: `app/mcp_agent.py` already included `- Use get_lecture_summary when asked about the contents of a lecture.` in `INSTRUCTIONS`, yet the tool was unavailable until exposed by `app/mcp_server.py`. Because the agent queries MCP `tools/list` on startup, exposing the tool on the server immediately activated it across any compliant MCP client without modifying client code.
   - **Deterministic MCP protocol testing**: `tests/test_mcp_server.py` spawns the real `stdio` `app.mcp_server` subprocess and pairs it with Pydantic AI's `TestModel`, verifying MCP serialization and tool routing offline while skipping external servers (`fetch`, `aws`) in tests.
   - **Question**: In `app/mcp_server.py`, `get_lecture_summary` returns an informative message via `return` when a lecture file is missing (e.g., Lecture 99), whereas raising an exception surfaces as an MCP tool error (`[tool error]`). How does handling invalid inputs via descriptive `return` messages compare in recovery reliability against MCP error responses across different models?
+
+---
 
 ### Implementation Level
 
@@ -106,3 +110,71 @@ $ uv run --env-file .env python -m app.mcp_agent --trace "Make a quiz for Lectur
   - **Choosing between `return` (`[tool return]`) and `ToolError` (`[tool error]`)**: On the client side (`MCPToolset`), an MCP `isError=True` response is mapped to Pydantic AI's `RetryPromptPart` (`[tool error]`), which prompts the model to retry the tool call and consumes `max_retries` (default `1`). Using `raise ToolError` fits model-correctable formatting mistakes (e.g., passing `"next Tuesday"` instead of `"YYYY-MM-DD"`), whereas `return` fits user-supplied out-of-range inputs like `Lecture 99`, where the tool executed validly against the user's request and no automatic retry is desired.
   - **Validating against live data instead of hardcoded bounds**: Because `data/glossary.json` covers Lectures `1, 2, 3, 4, 6` (with no glossary entries for Lecture `5`), computing available lectures dynamically from `load_glossary()` avoids falsely telling the model that `Lecture 05` is valid—reflecting Lecture 6 Part 8.1's *Data → Harness → Model* debugging principle.
   - **Question**: In production MCP servers, when should an input check be enforced via JSON Schema constraints (e.g., Pydantic `Field(ge=1)` / `Literal[...]` causing schema validation errors) versus runtime validation inside the tool body returning actionable `ToolError` / `return` guidance?
+
+---
+
+### Advanced Level
+
+- Level attempted (Basic / Implementation / Advanced) — Advanced
+- What you did —
+  - Selected **Google Antigravity CLI (`agy`)** and reviewed its official MCP configuration documentation (**date checked: 2026-11-30**):
+    - [Google Antigravity – Model Context Protocol (MCP)](https://antigravity.google/docs/mcp?tab=cli)
+    - [Google Antigravity – Migrating from Gemini CLI to Antigravity CLI](https://antigravity.google/docs/cli/gcli-migration/)
+  - Compared Antigravity CLI's `mcp_config.json` format and lifecycle behavior against `app/mcp_servers.json` (`glossary`, `fetch`, `aws`) and `app/mcp_agent.py` across the four research questions in `lectures/06/problem.md`, and drafted an adapted workspace `.agents/mcp_config.json` configuration without modifying `app/mcp_servers.json`.
+- Results —
+  - **Comparison across the four research questions (`app/mcp_servers.json` vs. Google Antigravity CLI)**:
+
+| Research question | Course app (`app/mcp_servers.json` & `app/mcp_agent.py`) | Google Antigravity CLI (`mcp_config.json`) | Key difference & recommended action |
+|---|---|---|---|
+| **1. Where does the configuration go?** | Hardcoded to `app/mcp_servers.json` via `MCP_CONFIG` in `app/mcp_agent.py` | **Global:** `~/.gemini/config/mcp_config.json`<br>**Workspace:** `<workspace>/.agents/mcp_config.json`<br>**Plugins:** `<plugin-root>/mcp_config.json`<br>Interactive overlay via `/mcp` | Antigravity CLI does not auto-discover `app/mcp_servers.json`; copy/adapt definitions to `.agents/mcp_config.json` (workspace) or `~/.gemini/config/mcp_config.json` (global) |
+| **2. How does it start a server with a command?** | Root `"mcpServers"` map with `"command"` and `"args"` (optional `"env"`) over `stdio` (`glossary` via `uv`, `fetch` via `uvx`) | Root `"mcpServers"` map with `"command"` and `"args"` over `stdio`, plus optional `"env"`, `"cwd"`, `"timeoutSeconds"`, `"disabled"`, `"enabledTools"`/`"disabledTools"`, and per-tool `"tools"` | **No structural difference** for `glossary` and `fetch`; both `"command"` and `"args"` work identically |
+| **3. How does it connect by URL?** | `"url": "https://knowledge-mcp.global.api.aws"` over Streamable HTTP | Canonical key `"serverUrl"` for Streamable HTTP endpoints (`"url"` is still accepted as a legacy alias; legacy HTTP+SSE and `"httpUrl"` are unsupported), plus optional `"headers"`, `"authProviderType"`, and `"oauth"` | `"url"` works as an alias, while Google's migration guide marks `"url"`/`"httpUrl"` legacy and recommends `"serverUrl"` for consistency |
+| **4. Where does the configuration apply?** | Application-scoped to `app/mcp_agent.py` (which explicitly reads `app/mcp_servers.json`) | **Global** (`~/.gemini/config/mcp_config.json` applies to all projects) or **Workspace** (`<workspace>/.agents/mcp_config.json` applies only to the current workspace; plugins apply when enabled) | Antigravity CLI separates global vs. project-local scopes natively instead of binding to one app path |
+
+  - **Server-by-server adaptation (`glossary`, `fetch`, `aws`)**:
+    - `glossary` (`"command": "uv"`, `"args": ["run", "python", "-m", "app.mcp_server"]`) and `fetch` (`"command": "uvx"`, `"args": ["mcp-server-fetch==2026.11.11", "--no-readability-js"]`) transfer without modification.
+    - `aws` updates `"url"` to `"serverUrl": "https://knowledge-mcp.global.api.aws"` (compatible with Streamable HTTP). Keep `app/mcp_servers.json` intact so `app/mcp_agent.py` continues to run unchanged; add `.agents/mcp_config.json` only if exposing the servers to Antigravity CLI at the workspace level. (This comparison evaluates the documented configuration format; live Antigravity CLI startup/connectivity was not executed.)
+
+```json
+{
+  "mcpServers": {
+    "glossary": {
+      "command": "uv",
+      "args": [
+        "run",
+        "python",
+        "-m",
+        "app.mcp_server"
+      ]
+    },
+    "fetch": {
+      "command": "uvx",
+      "args": [
+        "mcp-server-fetch==2026.11.11",
+        "--no-readability-js"
+      ]
+    },
+    "aws": {
+      "serverUrl": "https://knowledge-mcp.global.api.aws"
+    }
+  }
+}
+```
+
+- Observations and questions —
+  - **Shared `mcpServers` convention vs. host-level differences**: Both `app/mcp_agent.py` and Antigravity CLI use a root `"mcpServers"` object with identical `stdio` fields (`command`, `args`, `env`), making local server definitions portable. Differences sit in host conventions—file discovery paths (`app/mcp_servers.json` vs. `.agents/mcp_config.json` / `~/.gemini/config/mcp_config.json`) and remote endpoint keys (`url` accepted as a legacy alias vs. `serverUrl` as the current canonical key).
+  - **Solving the STEP 4 "harness tax" via Lazy vs. Eager tool loading**: In Exercises STEP 4, `app/mcp_agent.py` eagerly injected all 7 tool schemas into every turn (increasing input tokens from `621` to `6,771`). Antigravity CLI directly addresses Lecture 6 Part 1.6 ("Harness Tax") and Part 3.6 (Tool Search) by **lazy-loading** MCP tools by default—caching schemas under `~/.gemini/antigravity-cli/mcp/<serverName>/<toolName>.json` and reading parameters only on demand, while allowing `"tools": {"<name>": {"eager": true}}` for high-frequency tools.
+  - **Client-side least privilege & protocol alignment**: Reflecting Lecture 6 Part 2, Antigravity CLI pairs MCP's Streamable HTTP transport (retiring legacy `2024-11-05` HTTP+SSE) with built-in `"headers"`, `"authProviderType": "google_credentials"`, `"oauth"` (supporting CIMD/DCR), and `"enabledTools"` / `"disabledTools"` filters so hosts can enforce least-privilege tool visibility per server.
+  - **Question**: Even though MCP standardizes the wire protocol between client and server, client configuration schemas still vary across hosts (`mcpServers` vs. VS Code's `servers`, `url` vs. `serverUrl`, `.agents/mcp_config.json` vs. `.mcp.json`). Would a cross-host standard for workspace MCP config discovery improve portability, or are host-specific extensions (like Antigravity's lazy-loading flags and tool allowlists) too coupled to each harness?
+
+---
+
+## Honesty about AI Use
+
+- **Where AI tools were used** —
+  - Used **Google Antigravity CLI (`agy`)** and AI-assisted research to help draft `make_quiz` in `app/mcp_server.py`, organize the structured comparison tables and observations in `lectures/06/answer.md`, and gather/cross-reference the official Antigravity CLI MCP documentation for the Advanced level.
+- **What was verified directly** —
+  - **Code and configuration review**: Inspected all edits in `app/mcp_servers.json` and `app/mcp_server.py`, confirming no secrets or machine-specific paths were committed and that `app/mcp_agent.py` and `app/tools.py` remained unmodified.
+  - **Live command execution and traces**: Executed every `--list-tools` and `--trace` command directly against `.env` (`AIE_MODEL=gemini-3.1-flash-lite`) for Exercises STEP 1–4, Basic homework (`Lecture 02`), and Implementation homework (`Lecture 02` and `Lecture 99` across `return`, `raise ValueError`, and `raise ToolError`), recording verbatim `[tool call]`, `[tool return]`/`[tool error]`, and `[usage]` outputs from terminal runs.
+  - **Automated tests**: Ran `uv run pytest -q` (`21 passed`) to verify offline MCP server/client wiring without API keys or external network calls.
+  - **Official documentation cross-check (Advanced level)**: Checked all four research answers (`mcp_config.json` global and workspace paths, `command`/`args` schema, `serverUrl` vs. legacy alias `url`, Streamable HTTP transport, and lazy vs. eager tool loading) against the live official Antigravity documentation on `2026-11-30`, and explicitly noted that `.agents/mcp_config.json` was evaluated from documentation rather than tested in a live Antigravity CLI session.
