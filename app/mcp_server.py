@@ -13,6 +13,8 @@ to the learning agent and to other MCP clients.
 """
 
 import argparse
+import json
+import random
 
 from mcp.server.mcpserver import MCPServer
 
@@ -29,6 +31,33 @@ server.tool()(tools.search_glossary)
 
 # TODO(Basic homework): expose get_lecture_summary as well
 server.tool()(tools.get_lecture_summary)
+
+
+@server.tool()
+def make_quiz(lecture: int) -> str:
+    """Pick one glossary term from the specified lecture (an integer starting at 1) and return a review question and answer.
+
+    Use when asked for a quiz or review question for a session, such as "Make a quiz for Lecture 02."
+    """
+    glossary = tools.load_glossary()
+    terms = [entry for entry in glossary if entry.get("lecture") == lecture]
+    if not terms:
+        available = sorted({entry["lecture"] for entry in glossary})
+        available_str = ", ".join(f"Lecture {n:02d}" for n in available)
+        return (
+            f"Cannot make a quiz for Lecture {lecture:02d}: no glossary terms exist for Lecture {lecture:02d}. "
+            f"Please specify one of the available lectures with glossary terms ({available_str})."
+        )
+    entry = random.choice(terms)
+    return json.dumps(
+        {
+            "lecture": lecture,
+            "term": entry["term"],
+            "question": f"What does '{entry['term']}' mean in the context of Lecture {lecture:02d}?",
+            "answer": entry["definition"],
+        },
+        ensure_ascii=False,
+    )
 
 
 def main() -> None:

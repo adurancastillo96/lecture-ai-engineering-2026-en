@@ -19,6 +19,8 @@
 
 <!-- Complete one of the Basic, Implementation, or Advanced levels. -->
 
+### Basic Level
+
 - Level attempted (Basic / Implementation / Advanced) — Basic
 - What you did —
   - Kept `app/mcp_servers.json` (with `glossary`, `fetch`, and `aws`) and `app/mcp_agent.py` unchanged.
@@ -51,3 +53,56 @@ $ uv run --env-file .env python -m app.mcp_agent --trace "What will we learn in 
   - **Server-side extensibility without touching the client**: `app/mcp_agent.py` already included `- Use get_lecture_summary when asked about the contents of a lecture.` in `INSTRUCTIONS`, yet the tool was unavailable until exposed by `app/mcp_server.py`. Because the agent queries MCP `tools/list` on startup, exposing the tool on the server immediately activated it across any compliant MCP client without modifying client code.
   - **Deterministic MCP protocol testing**: `tests/test_mcp_server.py` spawns the real `stdio` `app.mcp_server` subprocess and pairs it with Pydantic AI's `TestModel`, verifying MCP serialization and tool routing offline while skipping external servers (`fetch`, `aws`) in tests.
   - **Question**: In `app/mcp_server.py`, `get_lecture_summary` returns an informative message via `return` when a lecture file is missing (e.g., Lecture 99), whereas raising an exception surfaces as an MCP tool error (`[tool error]`). How does handling invalid inputs via descriptive `return` messages compare in recovery reliability against MCP error responses across different models?
+
+### Implementation Level
+
+- Level attempted (Basic / Implementation / Advanced) — Implementation
+- What you did —
+  - Defined a new `@server.tool()` function `make_quiz(lecture: int) -> str` directly in `app/mcp_server.py`, keeping `app/mcp_agent.py` and `app/mcp_servers.json` unchanged.
+  - Filtered `tools.load_glossary()` (`data/glossary.json`, which currently holds terms for Lectures `01, 02, 03, 04, 06`) by `lecture` and returned a JSON quiz (`lecture`, `term`, `question`, `answer`) using `random.choice(terms)` when entries exist.
+  - When no glossary terms exist for the requested `lecture` (e.g., `99`, `0`, or `5`), computed the available lecture numbers dynamically from `data/glossary.json` and used `return` to send a clear, actionable message (applying Lecture 6 Part 3.7's actionable error-message design).
+  - Tested `--list-tools`, a valid query (`"Make a quiz for Lecture 02."`), an out-of-range query (`"Make a quiz for Lecture 99."`), `uv run pytest -q`, and empirically compared `return` (`[tool return]`) against `raise ValueError(...)` and `raise ToolError(...)` (`[tool error]`) on `"Make a quiz for Lecture 99."`.
+- Results —
+  - **Dynamic tool discovery (`--list-tools`)**: `Tools visible to the model` increased from `8` to `9`, exposing `[glossary_make_quiz]` (`Arguments: {"lecture": {"title": "Lecture", "type": "integer"}}`). Even though `INSTRUCTIONS` in `app/mcp_agent.py` never mentions `make_quiz`, the model discovered and called it purely from its docstring and parameter schema.
+  - **Valid argument (`Lecture 02`)**: Called `glossary_make_quiz({'lecture': 2})`, received the JSON quiz for `"Quantization"`, and generated a Lecture 02 review question, answer, and study hint ending with `(Lecture 02)` (`5,604` input / `153` output tokens, `2` model responses).
+  - **Out-of-range argument (`Lecture 99`) — `return` vs. `raise` comparison (`gemini-3.1-flash-lite`)**:
+
+| Out-of-range handling in `make_quiz` | Trace channel & Pydantic AI part | What the model actually received | Observed model behavior & usage |
+|---|---|---|---|
+| `return "Cannot make a quiz..."` *(final)* | `[tool return]` (`ToolReturnPart`, MCP `isError=False`) | Full descriptive string listing `Lecture 01, Lecture 02, Lecture 03, Lecture 04, Lecture 06` | Cleanly informed user that Lecture 99 has no glossary terms and listed the 5 available lectures (`5,588` in / `88` out tokens, `2` responses) |
+| `raise ValueError("Cannot make a quiz...")` | `[tool error]` (`RetryPromptPart`, MCP `isError=True`) | **Message stripped by `MCPServer`**: `Error executing tool make_quiz` (server logged full traceback as `UnexpectedToolError`) | Could not tell the user which lectures exist; apologized generically (`5,544` in / `68` out tokens, `2` responses) |
+| `raise ToolError("Cannot make a quiz...")` | `[tool error]` (`RetryPromptPart`, MCP `isError=True`) | Message preserved: `Error executing tool make_quiz: Cannot make a quiz for Lecture 99...` (server logged `INFO`) | Listed `Lecture 01, Lecture 02, Lecture 03, Lecture 04, or Lecture 06` (`5,601` in / `112` out tokens, `2` responses) |
+
+  - **Test suite (`uv run pytest -q`)**: All `21 passed` without an API key or external network calls.
+
+```text
+$ uv run --env-file .env python -m app.mcp_agent --trace "Make a quiz for Lecture 02."
+--- trace ---
+[tool call]   glossary_make_quiz({'lecture': 2})
+[tool return] glossary_make_quiz -> {"lecture": 2, "term": "Quantization", "question": "What does 'Quantization' mean in the context of Lecture 02?", "answe…
+[usage] input 5,604 tokens / output 153 tokens / model responses 2
+
+$ uv run --env-file .env python -m app.mcp_agent --trace "Make a quiz for Lecture 99."   # final (return)
+--- trace ---
+[tool call]   glossary_make_quiz({'lecture': 99})
+[tool return] glossary_make_quiz -> Cannot make a quiz for Lecture 99: no glossary terms exist for Lecture 99. Please specify one of the available lectures …
+[usage] input 5,588 tokens / output 88 tokens / model responses 2
+
+$ uv run --env-file .env python -m app.mcp_agent --trace "Make a quiz for Lecture 99."   # temporary test (raise ValueError)
+--- trace ---
+[tool call]   glossary_make_quiz({'lecture': 99})
+[tool error]  glossary_make_quiz -> Error executing tool make_quiz
+[usage] input 5,544 tokens / output 68 tokens / model responses 2
+
+$ uv run --env-file .env python -m app.mcp_agent --trace "Make a quiz for Lecture 99."   # temporary test (raise ToolError)
+--- trace ---
+[tool call]   glossary_make_quiz({'lecture': 99})
+[tool error]  glossary_make_quiz -> Error executing tool make_quiz: Cannot make a quiz for Lecture 99: no glossary terms exist for Lecture 99. Please specif
+[usage] input 5,601 tokens / output 112 tokens / model responses 2
+```
+
+- Observations and questions —
+  - **MCP process-boundary exception masking (`ValueError` vs. `ToolError` vs. `return`)**: Unlike in-process Python tools, `mcp.server.mcpserver` treats arbitrary Python exceptions (`ValueError`) as unexpected server crashes (`UnexpectedToolError`) and intentionally hides their message text to avoid leaking internal server details—leaving the model with an opaque `Error executing tool make_quiz` string. Only explicit `ToolError` exceptions (SEP-1303 tool execution errors) or `return` strings reach the model with actionable context.
+  - **Choosing between `return` (`[tool return]`) and `ToolError` (`[tool error]`)**: On the client side (`MCPToolset`), an MCP `isError=True` response is mapped to Pydantic AI's `RetryPromptPart` (`[tool error]`), which prompts the model to retry the tool call and consumes `max_retries` (default `1`). Using `raise ToolError` fits model-correctable formatting mistakes (e.g., passing `"next Tuesday"` instead of `"YYYY-MM-DD"`), whereas `return` fits user-supplied out-of-range inputs like `Lecture 99`, where the tool executed validly against the user's request and no automatic retry is desired.
+  - **Validating against live data instead of hardcoded bounds**: Because `data/glossary.json` covers Lectures `1, 2, 3, 4, 6` (with no glossary entries for Lecture `5`), computing available lectures dynamically from `load_glossary()` avoids falsely telling the model that `Lecture 05` is valid—reflecting Lecture 6 Part 8.1's *Data → Harness → Model* debugging principle.
+  - **Question**: In production MCP servers, when should an input check be enforced via JSON Schema constraints (e.g., Pydantic `Field(ge=1)` / `Literal[...]` causing schema validation errors) versus runtime validation inside the tool body returning actionable `ToolError` / `return` guidance?
